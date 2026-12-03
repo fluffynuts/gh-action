@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -298,6 +299,7 @@ import (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--wait" {
+		os.Stdout.WriteString("ready\n")
 		io.Copy(io.Discard, os.Stdin)
 		return
 	}
@@ -381,8 +383,15 @@ func TestInstallReplacesABinaryThatIsRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stdout, err := running.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := running.Start(); err != nil {
 		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("the stand-in binary never said it was running: %q %v", line, err)
 	}
 	defer func() {
 		stdin.Close()
