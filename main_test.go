@@ -285,17 +285,55 @@ func TestUnzipRefusesEscapingEntries(t *testing.T) {
 	}
 }
 
+// probeSource is the stand-in for a downloaded gh-action: a real executable
+// on every OS, where a shell script would not run on Windows. It records the
+// arguments it was given, or with --wait stays running until stdin closes.
+const probeSource = `package main
+
+import (
+	"io"
+	"os"
+	"strings"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--wait" {
+		io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	os.WriteFile(os.Getenv("GH_ACTION_TEST_MARKER"), []byte(strings.Join(os.Args[1:], " ")), 0o644)
+}
+`
+
+func buildProbe(t *testing.T) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(probeSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module probe\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, exeName())
+	cmd := exec.Command("go", "build", "-o", exe, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building the stand-in binary: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 // The release flow end to end against a stand-in releases page: --upgrade
 // must download, verify and unpack the zip, run the unpacked binary with
 // --install, and leave nothing behind in the temp folder.
 func TestSelfUpgradeRunsInstallFromTheDownloadAndCleansUp(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the stand-in binary is a shell script")
-	}
 	marker := filepath.Join(t.TempDir(), "installed-with")
-	script := "#!/bin/sh\necho \"$@\" > " + marker + "\n"
 	asset := assetName()
-	zipData := makeZip(t, "", map[string]string{"gh-action-9.9.9-x/gh-action": script})
+	zipData := makeZip(t, "", map[string]string{"gh-action-9.9.9-x/" + exeName(): string(buildProbe(t))})
 	sum := sha256.Sum256(zipData)
 	sums := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
 
@@ -309,8 +347,11 @@ func TestSelfUpgradeRunsInstallFromTheDownloadAndCleansUp(t *testing.T) {
 	defer srv.Close()
 
 	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, tmp)
+	}
 	t.Setenv("GH_ACTION_RELEASES", srv.URL+"/releases")
+	t.Setenv("GH_ACTION_TEST_MARKER", marker)
 
 	var out, errOut bytes.Buffer
 	if code := upgradeSelf(&out, &errOut); code != 0 {
@@ -322,6 +363,42 @@ func TestSelfUpgradeRunsInstallFromTheDownloadAndCleansUp(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(tmp, "gh-action-upgrade-*")); len(left) != 0 {
 		t.Fatalf("left behind: %v", left)
+	}
+}
+
+// On Windows a running .exe can't be overwritten, only renamed, which is what
+// copyExecutable does there; on other systems a rename over it just works.
+// Either way the install must succeed while the old binary is running.
+func TestInstallReplacesABinaryThatIsRunning(t *testing.T) {
+	probe := buildProbe(t)
+	dest := filepath.Join(t.TempDir(), "bin", exeName())
+	os.MkdirAll(filepath.Dir(dest), 0o755)
+	if err := os.WriteFile(dest, probe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	running := exec.Command(dest, "--wait")
+	stdin, err := running.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := running.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stdin.Close()
+		running.Wait()
+	}()
+
+	replacement := filepath.Join(t.TempDir(), exeName())
+	newContents := append(append([]byte{}, probe...), []byte("newer")...)
+	if err := os.WriteFile(replacement, newContents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyExecutable(replacement, dest); err != nil {
+		t.Fatalf("replacing a running binary: %v", err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, newContents) {
+		t.Fatal("the installed binary was not replaced")
 	}
 }
 
@@ -603,5 +680,100 @@ func TestRepositoryLineIncludesRemote(t *testing.T) {
 	gitIn(t, root, "remote", "add", "origin", "https://github.com/a/b.git")
 	if got := describeRepository(filepath.Join(root, ".github")); got != "repository: "+root+" (https://github.com/a/b)" {
 		t.Errorf("with remote: %q", got)
+	}
+}
+
+func TestStatusExitsOneForARealErrorAndZeroForAnyOutput(t *testing.T) {
+	ctx := context.Background()
+	for _, verify := range []bool{false, true} {
+		var out, errOut bytes.Buffer
+		if code := runStatus(ctx, upgradeClient, t.TempDir(), verify, false, &out, &errOut); code != 1 || out.Len() != 0 {
+			t.Errorf("verify=%v, no .github folder: exit %d, stdout %q", verify, code, out.String())
+		}
+	}
+
+	empty := t.TempDir()
+	os.MkdirAll(filepath.Join(empty, ".github", "workflows"), 0o755)
+	var out bytes.Buffer
+	if code := runStatus(ctx, upgradeClient, empty, false, false, &out, &bytes.Buffer{}); code != 0 || !strings.Contains(out.String(), "No versioned actions") {
+		t.Errorf("a repo with nothing to list is a valid result: exit %d, %q", code, out.String())
+	}
+
+	root := statusRepo(t)
+	if code := runStatus(ctx, upgradeClient, root, false, false, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+		t.Errorf("status with upgrades available: exit %d", code)
+	}
+}
+
+func TestStatusExitsOneWhenAWorkflowCannotBeRead(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file that this user can't read")
+	}
+	root := statusRepo(t)
+	unreadable := filepath.Join(root, ".github", "workflows", "release.yml")
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(unreadable, 0o644)
+	var out, errOut bytes.Buffer
+	if code := runStatus(context.Background(), upgradeClient, root, false, false, &out, &errOut); code != 1 {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+}
+
+const (
+	oldCommit = "0000000000000000000000000000000000000001"
+	newCommit = "0000000000000000000000000000000000000002"
+)
+
+func staleFloatingPinRepo(t *testing.T) (root, workflow string) {
+	t.Helper()
+	root = t.TempDir()
+	workflow = filepath.Join(root, ".github", "workflows", "ci.yml")
+	os.MkdirAll(filepath.Dir(workflow), 0o755)
+	os.WriteFile(workflow, []byte("steps:\n  - uses: actions/checkout@"+oldCommit+"   # v4 pinned\n"), 0o644)
+	return root, workflow
+}
+
+var movedTagClient = fakeClient{tags: map[string][]actions.Tag{
+	"actions/checkout": {{Name: "v4", Commit: newCommit}, {Name: "v4.2.1", Commit: newCommit}, {Name: "v4.2.0", Commit: oldCommit}},
+}}
+
+func TestUpgradeRefreshesAStaleSHAPinKeepingItsVersion(t *testing.T) {
+	root, workflow := staleFloatingPinRepo(t)
+	var out bytes.Buffer
+	if code := runUpgrade(context.Background(), movedTagClient, upgradeOptions{force: true, path: root}, false, strings.NewReader(""), &out, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	data, _ := os.ReadFile(workflow)
+	if want := "steps:\n  - uses: actions/checkout@" + newCommit + "   # v4 pinned\n"; string(data) != want {
+		t.Fatalf("got %q want %q", data, want)
+	}
+	if !strings.Contains(out.String(), "v4 → v4 (new commit)") {
+		t.Fatalf("the list should say it is a new commit of the same version:\n%s", out.String())
+	}
+}
+
+func TestStatusAndVerifyReportAStaleSHAPinAsAnUpgrade(t *testing.T) {
+	root, _ := staleFloatingPinRepo(t)
+	var out bytes.Buffer
+	if code := runStatus(context.Background(), movedTagClient, root, true, false, &out, &bytes.Buffer{}); code != 2 {
+		t.Fatalf("verify: exit %d", code)
+	}
+	if !strings.Contains(out.String(), "v4 (new commit)") {
+		t.Fatalf("status output: %q", out.String())
+	}
+	var coloured bytes.Buffer
+	runStatus(context.Background(), movedTagClient, root, false, true, &coloured, &bytes.Buffer{})
+	if !strings.Contains(coloured.String(), "\x1b[31mv4\x1b[0m (\x1b[32mnew commit\x1b[0m)") {
+		t.Fatalf("colours: %q", coloured.String())
+	}
+}
+
+func TestAnUpToDateSHAPinIsNotReported(t *testing.T) {
+	root, workflow := staleFloatingPinRepo(t)
+	os.WriteFile(workflow, []byte("steps:\n  - uses: actions/checkout@"+newCommit+" # v4\n"), 0o644)
+	if code := runStatus(context.Background(), movedTagClient, root, true, false, &bytes.Buffer{}, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("verify: exit %d", code)
 	}
 }

@@ -24,6 +24,7 @@ type candidate struct {
 	major      bool
 	uses       []actions.Use
 	shaPinned  bool
+	refresh    bool
 	newVersion string
 }
 
@@ -32,7 +33,10 @@ func (c candidate) label(width int) string {
 	if c.major {
 		s += " (major)"
 	}
-	if c.shaPinned {
+	switch {
+	case c.refresh:
+		s += " (new commit)"
+	case c.shaPinned:
 		s += " (SHA)"
 	}
 	return s
@@ -154,7 +158,7 @@ func findCandidates(ctx context.Context, client tagLister, uses []actions.Use, s
 		if failed[u.Repo] {
 			continue
 		}
-		upgrade, ok := actions.FindUpgrade(u.Version, tags[u.Repo])
+		upgrade, ok := actions.FindUpgradeForUse(u, tags[u.Repo])
 		if !ok {
 			continue
 		}
@@ -171,7 +175,7 @@ func findCandidates(ctx context.Context, client tagLister, uses []actions.Use, s
 		if !exists {
 			g = &candidate{
 				action: u.Action, from: u.Version, to: upgrade.To.Tag.Name, newRef: newRef,
-				major: upgrade.Major, shaPinned: u.IsSHA, newVersion: upgrade.To.Tag.Name,
+				major: upgrade.Major, shaPinned: u.IsSHA, refresh: upgrade.Refresh, newVersion: upgrade.To.Tag.Name,
 			}
 			groups[key] = g
 			order = append(order, key)

@@ -66,3 +66,68 @@ func TestWithoutFloating(t *testing.T) {
 		}
 	}
 }
+
+func commitTags(pairs ...string) []Tag {
+	var out []Tag
+	for i := 0; i < len(pairs); i += 2 {
+		out = append(out, Tag{Name: pairs[i], Commit: pairs[i+1]})
+	}
+	return out
+}
+
+func shaPin(version, sha string) Use {
+	return Use{Action: "actions/checkout", Repo: "actions/checkout", Ref: sha, IsSHA: true, Version: version}
+}
+
+func TestFindUpgradeForUseRefreshesAStaleSHAPinOfTheSameVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		use  Use
+		tags []Tag
+	}{
+		{"floating tag that moved", shaPin("v4", "oldsha"), commitTags("v4", "newsha", "v4.2.1", "newsha", "v4.2.0", "oldsha")},
+		{"full version whose tag points elsewhere", shaPin("v4.2.1", "oldsha"), commitTags("v4.2.1", "newsha", "v4", "newsha")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			u, ok := FindUpgradeForUse(c.use, c.tags)
+			if !ok || !u.Refresh || u.To.Tag.Name != c.use.Version || u.To.Tag.Commit != "newsha" || u.Major {
+				t.Fatalf("got ok=%v %+v", ok, u)
+			}
+		})
+	}
+}
+
+func TestFindUpgradeForUseLeavesAnUpToDateSHAPinAlone(t *testing.T) {
+	if u, ok := FindUpgradeForUse(shaPin("v4", "NewSha"), commitTags("v4", "newsha", "v4.2.1", "newsha")); ok {
+		t.Fatalf("pinned to the tag's current commit (compared case-insensitively), got %+v", u)
+	}
+}
+
+func TestFindUpgradeForUsePrefersANewerVersionToARefresh(t *testing.T) {
+	u, ok := FindUpgradeForUse(shaPin("v4", "oldsha"), commitTags("v5", "c5", "v5.0.0", "c5", "v4", "newsha", "v4.2.1", "newsha"))
+	if !ok || u.Refresh || u.To.Tag.Name != "v5" || !u.Major {
+		t.Fatalf("got ok=%v %+v", ok, u)
+	}
+	u, ok = FindUpgradeForUse(shaPin("v4.1.0", "oldsha"), commitTags("v4.2.0", "c2", "v4.1.0", "newsha"))
+	if !ok || u.Refresh || u.To.Tag.Name != "v4.2.0" {
+		t.Fatalf("got ok=%v %+v", ok, u)
+	}
+}
+
+func TestFindUpgradeForUseIgnoresACommentNamingNoTag(t *testing.T) {
+	if u, ok := FindUpgradeForUse(shaPin("v9", "oldsha"), commitTags("v4", "newsha")); ok {
+		t.Fatalf("got %+v", u)
+	}
+}
+
+func TestFindUpgradeForUseNeverRefreshesAnUnpinnedRef(t *testing.T) {
+	use := Use{Ref: "v4", Version: "v4"}
+	if u, ok := FindUpgradeForUse(use, commitTags("v4", "anything", "v4.2.1", "anything")); ok {
+		t.Fatalf("got %+v", u)
+	}
+	u, ok := FindUpgradeForUse(Use{Ref: "v3", Version: "v3"}, commitTags("v3", "a", "v4", "b"))
+	if !ok || u.Refresh || u.To.Tag.Name != "v4" {
+		t.Fatalf("got ok=%v %+v", ok, u)
+	}
+}

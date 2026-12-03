@@ -66,7 +66,12 @@ func Checklist(in io.Reader, out io.Writer, labels []string, checked []bool) (se
 		case 'j':
 			cursor = min(cursor+1, len(labels)-1)
 		case 0x1b:
-			if next, err := keys.ReadByte(); err != nil || next != '[' {
+			next, err := keys.ReadByte()
+			if err != nil {
+				continue
+			}
+			if next != '[' {
+				keys.UnreadByte()
 				continue
 			}
 			arrow, err := keys.ReadByte()
@@ -86,20 +91,31 @@ func Checklist(in io.Reader, out io.Writer, labels []string, checked []bool) (se
 	}
 }
 
+// windowRows is how many items a long list shows at once, so that the
+// frame always fits on screen and a redraw can move back up over it.
+const windowRows = 10
+
 func checklistLines(labels []string, marks []bool, cursor int) []string {
-	lines := make([]string, 0, len(labels)+1)
-	for i, label := range labels {
+	top, bottom := 0, len(labels)
+	position := ""
+	if len(labels) > windowRows {
+		top = min(max(cursor-windowRows/2, 0), len(labels)-windowRows)
+		bottom = top + windowRows
+		position = fmt.Sprintf(" [%d-%d of %d]", top+1, bottom, len(labels))
+	}
+	lines := make([]string, 0, windowRows+1)
+	for i := top; i < bottom; i++ {
 		box := "[ ] "
 		if marks[i] {
 			box = "[x] "
 		}
 		if i == cursor {
-			lines = append(lines, "\x1b[36m❯ "+box+label+"\x1b[0m")
+			lines = append(lines, "\x1b[36m❯ "+box+labels[i]+"\x1b[0m")
 		} else {
-			lines = append(lines, "  "+box+label)
+			lines = append(lines, "  "+box+labels[i])
 		}
 	}
-	return append(lines, "\x1b[2m(↑/↓ to move, space to toggle, enter to upgrade the checked ones, q to quit)\x1b[0m")
+	return append(lines, "\x1b[2m(↑/↓ move, space toggle, enter upgrade checked, q quit)"+position+"\x1b[0m")
 }
 
 // IsInteractive reports whether both stdin and stdout are terminals.

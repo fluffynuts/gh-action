@@ -91,3 +91,51 @@ func TestRateLimitHintsAtToken(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// tagPagesServer serves total tags, 100 a page, oldest first, so the newest is on the last page.
+func tagPagesServer(total int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+		var parts []string
+		for i := (page - 1) * 100; i < min(page*100, total); i++ {
+			parts = append(parts, fmt.Sprintf(`{"name":"v1.0.%d","commit":{"sha":"c%d"}}`, i, i))
+		}
+		fmt.Fprintf(w, "[%s]", strings.Join(parts, ","))
+	}))
+}
+
+func TestTagsReadsEveryPageSoNoTagIsMissed(t *testing.T) {
+	srv := tagPagesServer(2500)
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	tags, err := c.Tags(context.Background(), "big/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 2500 || tags[2499].Name != "v1.0.2499" {
+		t.Fatalf("got %d tags; the newest (on the last page) is missing", len(tags))
+	}
+}
+
+func TestTagsErrorsRatherThanReturnAPartialListPastTheBound(t *testing.T) {
+	srv := tagPagesServer(maxTagPages*100 + 1)
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	tags, err := c.Tags(context.Background(), "huge/repo")
+	if err == nil || !strings.Contains(err.Error(), "huge/repo") {
+		t.Fatalf("want an error naming the repository, got %v (with %d tags)", err, len(tags))
+	}
+	if tags != nil {
+		t.Fatal("a partial list must not be returned alongside the error")
+	}
+}
+
+func TestTagsAtExactlyTheBoundIsFine(t *testing.T) {
+	srv := tagPagesServer(maxTagPages * 100)
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	if tags, err := c.Tags(context.Background(), "edge/repo"); err != nil || len(tags) != maxTagPages*100 {
+		t.Fatalf("got %d tags, %v", len(tags), err)
+	}
+}

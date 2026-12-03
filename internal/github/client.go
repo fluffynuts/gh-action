@@ -23,8 +23,11 @@ const APIURLVariable = "GH_ACTION_API_URL"
 
 const defaultAPIURL = "https://api.github.com"
 
-// maxTagPages bounds how many pages of 100 tags are read for one repository.
-const maxTagPages = 5
+// maxTagPages is a guard against a misbehaving server, not a limit anyone
+// should meet: a repository with more tags than this is an error, because
+// quietly using only some of its tags could report an old version as the
+// latest.
+const maxTagPages = 30
 
 // Client talks to the GitHub API.
 type Client struct {
@@ -106,7 +109,7 @@ func (c *Client) get(ctx context.Context, path, accept string) ([]byte, error) {
 // Tags lists a repository's tags, with the commit each points at.
 func (c *Client) Tags(ctx context.Context, repo string) ([]actions.Tag, error) {
 	var all []actions.Tag
-	for page := 1; page <= maxTagPages; page++ {
+	for page := 1; ; page++ {
 		body, err := c.get(ctx, fmt.Sprintf("/repos/%s/tags?per_page=100&page=%d", repo, page), "application/vnd.github+json")
 		if err != nil {
 			if nf, ok := err.(*NotFoundError); ok {
@@ -126,11 +129,13 @@ func (c *Client) Tags(ctx context.Context, repo string) ([]actions.Tag, error) {
 		for _, t := range batch {
 			all = append(all, actions.Tag{Name: t.Name, Commit: t.Commit.SHA})
 		}
+		if len(batch) > 0 && page > maxTagPages {
+			return nil, fmt.Errorf("%s has more than %d tags, more than gh-action will read", repo, maxTagPages*100)
+		}
 		if len(batch) < 100 {
-			break
+			return all, nil
 		}
 	}
-	return all, nil
 }
 
 // Description is the action's own description from its action.yml, falling

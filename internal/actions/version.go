@@ -187,6 +187,9 @@ func hasMorePrecise(rs []Release, v Version) bool {
 type Upgrade struct {
 	To    Release
 	Major bool
+	// Refresh is true when the version stays the same and only the commit
+	// moves: a SHA pin whose tag has since been pointed at a newer commit.
+	Refresh bool
 }
 
 // FindUpgrade picks the release that current should move to, in the style
@@ -217,4 +220,23 @@ func FindUpgrade(current string, tags []Tag) (u Upgrade, ok bool) {
 		return Upgrade{}, false
 	}
 	return Upgrade{To: target, Major: target.Version.Major() > cur.Major()}, true
+}
+
+// FindUpgradeForUse is FindUpgrade for a use as found in a workflow. For a
+// SHA pin with nothing newer to move to, it also notices that the tag named
+// in the comment now points at a different commit, and offers that commit:
+// the user pinned a version, so the pin follows that version.
+func FindUpgradeForUse(u Use, tags []Tag) (Upgrade, bool) {
+	if upgrade, ok := FindUpgrade(u.Version, tags); ok {
+		return upgrade, true
+	}
+	if !u.IsSHA {
+		return Upgrade{}, false
+	}
+	for _, r := range Releases(tags, true) {
+		if r.Tag.Name == u.Version && r.Tag.Commit != "" && !strings.EqualFold(r.Tag.Commit, u.Ref) {
+			return Upgrade{To: r, Refresh: true}, true
+		}
+	}
+	return Upgrade{}, false
 }

@@ -2,7 +2,9 @@ package prompt
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -65,5 +67,105 @@ func TestConfirm(t *testing.T) {
 		if got := Confirm(strings.NewReader(in), &bytes.Buffer{}, "Upgrade all?"); got != want {
 			t.Errorf("%q: got %v want %v", in, got, want)
 		}
+	}
+}
+
+func numbered(n int) []string {
+	labels := make([]string, n)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("item-%02d", i)
+	}
+	return labels
+}
+
+func allChecked(n int) []bool {
+	marks := make([]bool, n)
+	for i := range marks {
+		marks[i] = true
+	}
+	return marks
+}
+
+func shown(lines []string, label string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, label) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestShortListsAreNotWindowed(t *testing.T) {
+	lines := checklistLines(numbered(10), allChecked(10), 9)
+	if len(lines) != 11 || !shown(lines, "item-00") || !shown(lines, "item-09") {
+		t.Fatalf("got %d lines: %q", len(lines), lines)
+	}
+}
+
+func TestLongListsShowTenItemsAndFollowTheCursor(t *testing.T) {
+	labels, marks := numbered(25), allChecked(25)
+	for cursor := 0; cursor < 25; cursor++ {
+		lines := checklistLines(labels, marks, cursor)
+		if len(lines) != 11 {
+			t.Fatalf("cursor %d: frame is %d lines, want 10 items and the hint, whatever the cursor", cursor, len(lines))
+		}
+		if !shown(lines, fmt.Sprintf("item-%02d", cursor)) {
+			t.Fatalf("cursor %d is not on screen: %q", cursor, lines)
+		}
+	}
+	top := checklistLines(labels, marks, 0)
+	if !shown(top, "item-09") || shown(top, "item-10") {
+		t.Fatalf("top of the list: %q", top)
+	}
+	bottom := checklistLines(labels, marks, 24)
+	if !shown(bottom, "item-24") || !shown(bottom, "item-15") || shown(bottom, "item-14") {
+		t.Fatalf("bottom of the list: %q", bottom)
+	}
+	if !shown(top, "25") {
+		t.Errorf("the hint should say how many there are: %q", top)
+	}
+}
+
+func TestWindowedListStillTogglesTheItemUnderTheCursor(t *testing.T) {
+	var out bytes.Buffer
+	keys := strings.Repeat("j", 17) + " \r"
+	got, ok := Checklist(strings.NewReader(keys), &out, numbered(25), allChecked(25))
+	if !ok || len(got) != 24 {
+		t.Fatalf("got %v %v", got, ok)
+	}
+	for _, i := range got {
+		if i == 17 {
+			t.Fatal("item 17 should have been unchecked")
+		}
+	}
+}
+
+func TestEveryRedrawOfALongListIsTheSameHeight(t *testing.T) {
+	var out bytes.Buffer
+	Checklist(strings.NewReader(strings.Repeat("j", 15)+"\r"), &out, numbered(40), allChecked(40))
+	// Each redraw first moves up by the height of the last frame; they must all be 11.
+	for _, move := range regexp.MustCompile(`\x1b\[(\d+)A`).FindAllStringSubmatch(out.String(), -1) {
+		if move[1] != "11" {
+			t.Fatalf("redraw moved up %s lines, want 11", move[1])
+		}
+	}
+}
+
+func TestAnEscapeThatIsNotAnArrowDoesNotSwallowTheNextKey(t *testing.T) {
+	got, ok := run("\x1b \r", []bool{true, true, true})
+	if !ok || !reflect.DeepEqual(got, []int{1, 2}) {
+		t.Fatalf("space after a bare Esc should still toggle: got %v %v", got, ok)
+	}
+	got, ok = run("\x1bj \r", []bool{true, true, true})
+	if !ok || !reflect.DeepEqual(got, []int{0, 2}) {
+		t.Fatalf("j after a bare Esc should still move: got %v %v", got, ok)
+	}
+}
+
+func TestTheHintFitsAnEightyColumnTerminal(t *testing.T) {
+	lines := checklistLines(numbered(200), allChecked(200), 100)
+	hint := regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(lines[len(lines)-1], "")
+	if n := len([]rune(hint)); n > 80 {
+		t.Fatalf("the hint is %d columns wide and would wrap, breaking the redraw: %q", n, hint)
 	}
 }

@@ -61,8 +61,13 @@ type Use struct {
 	// version named in the trailing comment. Empty when there is none.
 	Version string
 
-	prefix string
-	quote  string
+	// line is the original text (without its line ending), and the offsets
+	// locate the ref and the trailing comment in it, so an edit changes only
+	// those bytes and leaves the surrounding whitespace as the user wrote it.
+	line         string
+	refStart     int
+	refEnd       int
+	commentStart int
 }
 
 var (
@@ -82,16 +87,26 @@ type Skip struct {
 // parseUseLine reads one line. skip is non-nil for a uses line that is
 // recognised but left alone; both are nil for lines that aren't external uses.
 func parseUseLine(file string, n int, line string) (use *Use, skip *Skip) {
-	m := usesLine.FindStringSubmatch(strings.TrimRight(line, "\r"))
-	if m == nil {
+	line = strings.TrimRight(line, "\r")
+	idx := usesLine.FindStringSubmatchIndex(line)
+	if idx == nil {
 		return nil, nil
 	}
-	action, ref := m[3], m[4]
+	group := func(n int) string {
+		if idx[2*n] < 0 {
+			return ""
+		}
+		return line[idx[2*n]:idx[2*n+1]]
+	}
+	action, ref := group(3), group(4)
 	if strings.HasPrefix(action, ".") || strings.HasPrefix(action, "docker:") || strings.Count(action, "/") < 1 {
 		return nil, nil
 	}
 	repo := strings.Join(strings.SplitN(action, "/", 3)[:2], "/")
-	u := &Use{File: file, Line: n, Action: action, Repo: repo, Ref: ref, Comment: m[5], IsSHA: shaRef.MatchString(ref), prefix: m[1], quote: m[2]}
+	u := &Use{
+		File: file, Line: n, Action: action, Repo: repo, Ref: ref, Comment: group(5), IsSHA: shaRef.MatchString(ref),
+		line: line, refStart: idx[8], refEnd: idx[9], commentStart: idx[10],
+	}
 	switch {
 	case u.IsSHA:
 		fields := strings.Fields(u.Comment)
@@ -179,15 +194,16 @@ type Change struct {
 }
 
 func (c Change) render() string {
-	line := c.Use.prefix + c.Use.quote + c.Use.Action + "@" + c.NewRef + c.Use.quote
-	comment := c.Use.Comment
-	if c.Use.IsSHA {
-		comment = strings.Replace(comment, c.Use.Version, c.NewVersion, 1)
+	u := c.Use
+	line := u.line
+	// The comment comes later in the line than the ref, so it is edited first and the ref's offsets stay valid.
+	if u.IsSHA && u.commentStart >= 0 {
+		if at := strings.Index(u.Comment, u.Version); at >= 0 {
+			start := u.commentStart + at
+			line = line[:start] + c.NewVersion + line[start+len(u.Version):]
+		}
 	}
-	if comment != "" {
-		line += " # " + comment
-	}
-	return line
+	return line[:u.refStart] + c.NewRef + line[u.refEnd:]
 }
 
 // Apply rewrites the files in place, touching only the changed lines. A line
@@ -235,6 +251,7 @@ func applyToFile(path string, changes []Change) error {
 		if strings.HasSuffix(old, "\r") {
 			cr = "\r"
 		}
+		c.Use = *u
 		lines[c.Use.Line] = c.render() + cr
 	}
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), info.Mode().Perm())

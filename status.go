@@ -62,12 +62,16 @@ func runStatus(ctx context.Context, client tagLister, path string, verify, color
 			fmt.Fprintln(stdout, displayName(githubDir, u.File))
 		}
 		line := fmt.Sprintf("  - %-*s  ", width, u.Action)
-		switch upgrade, ok := actions.FindUpgrade(u.Version, tags[u.Repo]); {
+		switch upgrade, ok := actions.FindUpgradeForUse(u, tags[u.Repo]); {
 		case failed[u.Repo]:
 			line += u.Version + " (latest unknown)"
 		case ok:
 			upgradesAvailable = true
-			line += paint(ansiRed, u.Version) + " (" + paint(ansiGreen, upgrade.To.Tag.Name) + ")"
+			latest := upgrade.To.Tag.Name
+			if upgrade.Refresh {
+				latest = "new commit"
+			}
+			line += paint(ansiRed, u.Version) + " (" + paint(ansiGreen, latest) + ")"
 		default:
 			line += paint(ansiGreen, u.Version)
 		}

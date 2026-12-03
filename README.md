@@ -54,7 +54,7 @@ Press enter to upgrade everything, or space on an item to leave it out. When the
 - `-f`, `--force`: upgrade everything without asking, for cron jobs and CI.
 - `path`: the repository to work on. Without it, the closest `.github` folder at or above the current folder is used, so it works from any subfolder of a repository.
 
-Your pinning style is kept: `v3` moves to `v4`, `v3.1.0` to `v4.2.1`, and a commit SHA pinned with a version comment (`uses: actions/checkout@<sha> # v3.1.0`) moves to the new commit and the comment is updated. Refs that aren't versions (`@main`), SHA pins without a version comment, local actions (`./...`), `docker://` actions and unreachable repositories are skipped, and said so.
+Your pinning style is kept: `v3` moves to `v4`, `v3.1.0` to `v4.2.1`, and a commit SHA pinned with a version comment (`uses: actions/checkout@<sha> # v3.1.0`) moves to the new commit and the comment is updated. A SHA pin whose tag has since moved to a newer commit (`# v4`, with `v4` re-pointed) is offered as a new commit of the same version (`v4 → v4 (new commit)`) when no newer version exists; `status` shows it as `v4 (new commit)` and `verify` counts it as an upgrade. Refs that aren't versions (`@main`), SHA pins without a version comment, local actions (`./...`), `docker://` actions and unreachable repositories are skipped, and said so.
 
 The exit code is non-zero if any lookup or write failed; the upgrades that could be made still are. With nothing to upgrade it prints `Nothing to do`.
 
@@ -72,7 +72,7 @@ test.yml
 
 On a terminal, a current version with no upgrade is green; one with an upgrade is red, with the latest version in green (set `NO_COLOR` to turn colour off). `path` works as it does for `upgrade`.
 
-`status` always exits 0. `verify` is the same but exits 2 when any upgrade is available, so it can fail a CI job; it exits 1 if an action couldn't be checked and there were no upgrades to report.
+`status` exits 0 whenever it produces output, including when upgrades are available, and 1 for a real error (no `.github` folder found, a file that can't be read). `verify` is the same but exits 2 when any upgrade is available, so it can fail a CI job; it exits 1 if an action couldn't be checked and there were no upgrades to report.
 
 ### GitHub API access
 

@@ -104,7 +104,7 @@ func TestApplyChangesOnlyTheChosenLines(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	want := strings.NewReplacer(
 		"actions/checkout@v3", "actions/checkout@v4",
-		`"actions/setup-node@v3.1.0"  # keep me`, `"actions/setup-node@v4.0.2" # keep me`,
+		`"actions/setup-node@v3.1.0"  # keep me`, `"actions/setup-node@v4.0.2"  # keep me`,
 		"0123456789abcdef0123456789abcdef01234567 # v3.0.1 pinned", "fedcba9876543210fedcba9876543210fedcba98 # v4.1.0 pinned",
 	).Replace(workflow)
 	want = strings.ReplaceAll(want, "\n", "\r\n")
@@ -124,5 +124,51 @@ func TestApplyRefusesAStaleScan(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "@v2") {
 		t.Fatalf("file was modified: %s", data)
+	}
+}
+
+func TestApplyKeepsTheWhitespaceAroundWhatItChanges(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".github", "workflows", "ci.yml")
+	original := "steps:\n" +
+		"  -   uses:   actions/checkout@v3      #    aligned   note  \n" +
+		"  - uses: actions/cache@0123456789abcdef0123456789abcdef01234567   #   v3.0.1    stays pinned\t\n" +
+		"  - uses: actions/setup-go@v5\t# tab before comment\n"
+	write(t, path, original)
+	uses, _, err := Scan(filepath.Join(root, ".github"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changes []Change
+	for _, u := range uses {
+		ref, version := "v4", "v4"
+		if u.IsSHA {
+			ref, version = "fedcba9876543210fedcba9876543210fedcba98", "v4.1.0"
+		}
+		changes = append(changes, Change{Use: u, NewRef: ref, NewVersion: version})
+	}
+	if err := Apply(changes); err != nil {
+		t.Fatal(err)
+	}
+	want := "steps:\n" +
+		"  -   uses:   actions/checkout@v4      #    aligned   note  \n" +
+		"  - uses: actions/cache@fedcba9876543210fedcba9876543210fedcba98   #   v4.1.0    stays pinned\t\n" +
+		"  - uses: actions/setup-go@v4\t# tab before comment\n"
+	if data, _ := os.ReadFile(path); string(data) != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", data, want)
+	}
+}
+
+func TestApplyUsesTheLineAsItIsNowNotAsItWasScanned(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".github", "workflows", "ci.yml")
+	write(t, path, "steps:\n  - uses: actions/checkout@v3 # a\n")
+	uses, _, _ := Scan(filepath.Join(root, ".github"))
+	write(t, path, "steps:\n  -    uses: actions/checkout@v3     # a\n")
+	if err := Apply([]Change{{Use: uses[0], NewRef: "v4", NewVersion: "v4"}}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "steps:\n  -    uses: actions/checkout@v4     # a\n" {
+		t.Fatalf("got %q", data)
 	}
 }
