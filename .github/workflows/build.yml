@@ -1,0 +1,184 @@
+# Tests on every push, then builds a zip for every platform (see make.sh's dist
+# target, which does the packaging). The zips are attached to the workflow run as artifacts,
+# and a push to master also publishes them as a GitHub release.
+#
+# Release versions are VERSION (major.minor, bumped by hand) plus the run
+# number as the third part: 1.0.57. Every push to master is released, so the
+# run number is what tells those releases apart, and it keeps each release a
+# valid semantic version that GitHub sorts above the last.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+# Reading the repo is all this needs: uploading a run's artifacts is
+# authorised by the run itself, not by the token's permissions.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # A healthy run takes 3 to 5 minutes. Without this a stalled step (an apt mirror that has gone slow, say) holds the job
+    # for GitHub's default six hours. It counts from when a runner starts the job, not from when it is queued.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  package:
+    name: package (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+    # Every target is cross-compiled from Linux: gh-action has no cgo, and zip(1)
+    # there is what keeps the binary's executable bit in the archive.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Package
+        id: dist
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          # The version's third part, in the zip's name and in the binary.
+          BUILD: ${{ github.run_number }}
+        run: |
+          zip=$(./make.sh dist | tail -n 1)
+          echo "zip=$zip" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.dist.outputs.zip }}
+          # Upload the zip as it is: the artifact's own zipping would wrap it
+          # in a second zip, and drops file permissions besides.
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    # Publishing a release creates its tag, which is a write to the repo;
+    # only this job asks for that. Reading pull requests finds the one a
+    # push merged, for the notes.
+    permissions:
+      contents: write
+      pull-requests: read
+    # Two quick pushes must not race to publish.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gh-action-*.zip
+          merge-multiple: true
+          path: dist
+          # Keep the zips as they are. Left to itself this unpacks each one
+          # into a folder, and re-zipping those would lose the executable
+          # bit the package job's zip(1) kept.
+          skip-decompress: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          version="$(tr -d '[:space:]' <VERSION).$BUILD"
+          tag="v$version"
+          # Found rather than globbed at dist/*.zip, so it doesn't matter
+          # exactly where download-artifact puts them — and each one is
+          # checked to be a zip before anything is published.
+          mapfile -t zips < <(find dist -type f -name 'gh-action-*.zip' | sort)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "::error::no release zips found under dist/"
+            find dist -ls
+            exit 1
+          fi
+          # Published under fixed names (gh-action-linux-amd64.zip, ...), so
+          # releases/latest/download/<name> always works for the install
+          # scripts and gh-action --upgrade; the version is in the tag, in the
+          # folder inside each zip, and in gh-action --version. SHA256SUMS lets
+          # them check a download before unpacking it.
+          mkdir -p release
+          for zip in "${zips[@]}"; do
+            unzip -tq "$zip" >/dev/null || { echo "::error::$zip is not a valid zip"; exit 1; }
+            name=$(basename "$zip")
+            cp "$zip" "release/${name/-$version/}"
+          done
+          (cd release && sha256sum gh-action-*.zip >SHA256SUMS)
+          cat release/SHA256SUMS
+          assets=(release/gh-action-*.zip release/SHA256SUMS)
+          # The pull request this push merged, if it came from one: its title
+          # and description head the notes. A push straight to master has none.
+          # Not finding it is said, and the release goes ahead without it.
+          # The description goes to a file, never into this script.
+          pr_filter='[.[] | select(.merged_at != null)][0] | if . then "## \(.title) (#\(.number))\n\n\(.body // "")\n\n---\n" else empty end'
+          if ! gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq "$pr_filter" >notes.md; then
+            echo "::warning::couldn't look up the pull request $GITHUB_SHA came from: released without its summary"
+            : >notes.md
+          fi
+          # A push straight to master has no pull request: its last commit's message heads the notes instead, as it is most
+          # likely what changed. Subject as the heading, the rest below it. Also to a file, never into this script.
+          if [ ! -s notes.md ]; then
+            commit_filter='.commit.message | split("\n") | "## \(.[0])\n\n\(.[1:] | map(select(test("^Co-Authored-By:"; "i") | not)) | join("\n") | sub("^\\n+"; "") | sub("\\n+$"; ""))\n\n---\n"'
+            if ! gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq "$commit_filter" >notes.md; then
+              echo "::warning::couldn't read the commit message of $GITHUB_SHA: released without it"
+              : >notes.md
+            fi
+          fi
+          cat >>notes.md <<'EOF'
+          To install:
+          - Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/fluffynuts/gh-action/master/install.sh | sh`
+          - Windows: `irm https://raw.githubusercontent.com/fluffynuts/gh-action/master/install.ps1 | iex`
+          - Manual: download the zip for your platform (below), unzip it anywhere, and run
+            `gh-action --install` from the folder it makes.
+
+          To upgrade, run the same command again, or `gh-action --upgrade` once gh-action is installed.
+
+          | Platform | Zip |
+          |---|---|
+          | Linux (x86-64) | `gh-action-linux-amd64.zip` |
+          | Linux (ARM) | `gh-action-linux-arm64.zip` |
+          | macOS (Apple Silicon) | `gh-action-macos-arm64.zip` |
+          | macOS (Intel) | `gh-action-macos-amd64.zip` |
+          | Windows (x86-64) | `gh-action-windows-amd64.zip` |
+          | Windows (ARM) | `gh-action-windows-arm64.zip` |
+
+          `SHA256SUMS` holds each zip's checksum. The install scripts and `gh-action --upgrade` check it.
+
+          macOS: the binary isn't signed, so if it's blocked after downloading in a browser, run
+          `xattr -dr com.apple.quarantine <folder>` once.
+          EOF
+          # A re-run of the same workflow run finds its release already made,
+          # and replaces the zips rather than failing.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "gh-action $version" \
+              --notes-file notes.md \
+              --latest
+          fi

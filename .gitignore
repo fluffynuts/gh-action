@@ -1,0 +1,5 @@
+/gh-action
+/dist/
+*.exe
+.idea/
+tmp
